@@ -136,6 +136,18 @@ function mergeSettings(base: any, s: any) {
   }
   if (typeof s.notes === "string") out.notes = s.notes.slice(0, 5000);
   if (typeof s.balanceTitle === "string") out.balanceTitle = s.balanceTitle.slice(0, 200);
+  if (s.options && typeof s.options === "object") {
+    out.options = {};
+    for (const k of ["income", "expenses"]) {
+      if (!s.options[k] || typeof s.options[k] !== "object") continue;
+      out.options[k] = {};
+      for (const [f, arr] of Object.entries(s.options[k])) if (/^[a-zA-Z]{1,30}$/.test(f) && Array.isArray(arr)) out.options[k][f] = [...new Set((arr as any[]).map((x) => String(x).trim().slice(0, 120)).filter(Boolean))].slice(0, 500);
+    }
+  }
+  if (s.categories && typeof s.categories === "object") {
+    out.categories = {};
+    for (const k of ["income", "expenses"]) if (Array.isArray(s.categories[k])) out.categories[k] = [...new Set(s.categories[k].map((x: any) => String(x).trim().slice(0, 120)).filter(Boolean))].slice(0, 300);
+  }
   if (s.expFilter && typeof s.expFilter === "object") {
     const f: any = {};
     for (const k of ["status", "priority", "impl", "emergency"]) f[k] = Array.isArray(s.expFilter[k]) ? s.expFilter[k].map((x: any) => String(x)).slice(0, 50) : [];
@@ -185,7 +197,56 @@ async function getConfig() {
 }
 
 // ---------- handler ----------
+// ---------- activity log (יומן שינויים) ----------
+type LogEntry = { t: string; who: string; email?: string; action: string; year?: string; kind?: string; text?: string; changes?: { f: string; from: any; to: any }[]; meta?: any };
+const LOG_FIELDS_SKIP = new Set(["id", "updatedAt", "updatedBy"]);
+function diffRows(a: any, b: any) {
+  const out: { f: string; from: any; to: any }[] = [];
+  for (const k of new Set([...Object.keys(a || {}), ...Object.keys(b || {})])) {
+    if (LOG_FIELDS_SKIP.has(k)) continue;
+    const x = a?.[k] ?? null, y = b?.[k] ?? null;
+    if (String(x) !== String(y)) out.push({ f: k, from: x, to: y });
+  }
+  return out;
+}
+async function writeLog(entries: LogEntry[]) {
+  if (!entries.length) return;
+  const key = `log/${new Date().toISOString().slice(0, 7)}`;
+  for (let i = 0; i < 6; i++) {
+    const cur = await store().getWithMetadata(key, { type: "json" });
+    const list = ((cur?.data as LogEntry[]) || []).concat(entries).slice(-5000);
+    const { modified } = await store().setJSON(key, list, cur ? { onlyIfMatch: cur.etag } : { onlyIfNew: true });
+    if (modified) return;
+    await new Promise((r) => setTimeout(r, 60 + Math.random() * 120));
+  }
+}
+const KL: any = { income: "הכנסה", expenses: "הוצאה" };
+const OPTION_FIELDS: Record<string, string[]> = {
+  income: ["category", "status", "body", "level", "training", "price", "sector", "client"],
+  expenses: ["category", "classification", "status", "priority", "manager", "impl", "emergency"],
+};
+const FIELD_HE: Record<string, string> = { category: "קטגוריה", status: "תחזית/בוצע", body: "גוף", level: "רמת הסמכה/סיווג", training: "הדרכה", price: "מחיר", sector: "מגזר", client: "לקוח", classification: "סיווג", priority: "עדיפות", manager: "מנהל תקציב", impl: "יישום", emergency: "עדכון חירום" };
+const SYSTEM_STATUSES = ["תחזית", "בוצע", "לא התקיים"];
+// a value typed on a row is added to that field's managed list (when the list is managed)
+function syncOptions(doc: any, kind: string, row: any) {
+  const opts = doc.settings?.options?.[kind];
+  if (!opts) return;
+  for (const f of OPTION_FIELDS[kind]) {
+    const v = row[f] === null || row[f] === undefined ? "" : String(row[f]).trim();
+    if (v && Array.isArray(opts[f]) && !opts[f].includes(v)) opts[f].push(v);
+  }
+}
+const invSummary = (i: any) => [i?.supplier, i?.invoiceNo ? "#" + i.invoiceNo : null, i?.amount != null ? `₪${i.amount}` : null].filter(Boolean).join(" · ");
+const rowSummary = (r: any) => [r?.detail, r?.category, r?.amount != null ? `₪${r.amount}` : null].filter(Boolean).join(" · ").slice(0, 160);
+
 export default async (req: Request, context: Context) => {
+  const L: LogEntry[] = [];
+  const res = await handle(req, context, L);
+  if (res.status < 300 && L.length) { try { await writeLog(L); } catch (e) { console.error("log failed", e); } }
+  return res;
+};
+
+async function handle(req: Request, context: Context, L: LogEntry[]): Promise<Response> {
   const url = new URL(req.url);
   const parts = url.pathname.replace(/^\/api\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
   const m = req.method;
@@ -206,6 +267,7 @@ export default async (req: Request, context: Context) => {
       const u: User = { email, name: String(body.name || email.split("@")[0]).slice(0, 80), role: "admin", ...hashPw(body.password), mustChange: !!body.mustChange, created: new Date().toISOString() };
       const { modified } = await store().setJSON("users", [u], cur === null ? { onlyIfNew: true } : { onlyIfMatch: cur.etag });
       if (!modified) return fail("המערכת כבר הוגדרה", 403);
+      L.push({ t: new Date().toISOString(), who: u.name, email, action: "setup", text: "הגדרה ראשונית של המערכת" });
       return json({ ok: true });
     }
     if (parts[0] === "login" && m === "POST") {
@@ -218,6 +280,7 @@ export default async (req: Request, context: Context) => {
       }
       u.lastLogin = new Date().toISOString();
       await saveUsers(users);
+      L.push({ t: u.lastLogin, who: u.name || u.email, email: u.email, action: "login", text: "כניסה למערכת" });
       return json({ token: await signToken(u.email, pwVer(u)), user: pubUser(u) });
     }
 
@@ -259,6 +322,7 @@ export default async (req: Request, context: Context) => {
     const canEdit = me.role === "admin" || me.role === "editor";
     const isAdmin = me.role === "admin";
     const who = me.name || me.email;
+    const log = (e: Omit<LogEntry, "t" | "who" | "email">) => L.push({ t: new Date().toISOString(), who, email: me.email, ...e });
 
     if (parts[0] === "me" && m === "GET") return json({ user: pubUser(me) });
 
@@ -267,6 +331,7 @@ export default async (req: Request, context: Context) => {
       if (!pwOk(body.password)) return fail("סיסמה של 8 תווים לפחות");
       Object.assign(me, hashPw(body.password), { mustChange: false });
       await saveUsers(users);
+      log({ action: "password", text: "שינוי סיסמה אישית" });
       return json({ token: await signToken(me.email, pwVer(me)), user: pubUser(me) });
     }
 
@@ -282,11 +347,13 @@ export default async (req: Request, context: Context) => {
         const role: Role = ["admin", "editor", "viewer"].includes(body.role) ? body.role : "viewer";
         users.push({ email, name: String(body.name || "").slice(0, 80) || email.split("@")[0], role, ...hashPw(body.password), mustChange: true, created: new Date().toISOString() });
         await saveUsers(users);
+        log({ action: "user.add", text: `הוספת משתמש ${email} (${role})` });
         return json({ users: users.map(pubUser) });
       }
       const target = users.find((u) => u.email === normEmail(parts[1]));
       if (!target) return fail("משתמש לא נמצא", 404);
       if (m === "PUT") {
+        const before = { role: target.role, name: target.name };
         if (body.role && ["admin", "editor", "viewer"].includes(body.role)) {
           if (target.role === "admin" && body.role !== "admin" && users.filter((u) => u.role === "admin").length === 1) return fail("חייב להישאר לפחות מנהל אחד");
           target.role = body.role;
@@ -297,6 +364,7 @@ export default async (req: Request, context: Context) => {
           Object.assign(target, hashPw(body.password), { mustChange: true });
         }
         await saveUsers(users);
+        log({ action: "user.update", text: `עדכון משתמש ${target.email}${body.password !== undefined ? " – איפוס סיסמה" : ""}`, changes: diffRows(before, { role: target.role, name: target.name }) });
         return json({ users: users.map(pubUser) });
       }
       if (m === "DELETE") {
@@ -304,8 +372,18 @@ export default async (req: Request, context: Context) => {
         if (target.role === "admin" && users.filter((u) => u.role === "admin").length === 1) return fail("חייב להישאר לפחות מנהל אחד");
         const rest = users.filter((u) => u !== target);
         await saveUsers(rest);
+        log({ action: "user.delete", text: `מחיקת משתמש ${target.email}` });
         return json({ users: rest.map(pubUser) });
       }
+    }
+
+    // activity log
+    if (parts[0] === "log" && m === "GET") {
+      const { blobs } = await store().list({ prefix: "log/" });
+      const months = blobs.map((b) => b.key.slice(4)).sort().reverse();
+      const month = /^\d{4}-\d{2}$/.test(String(url.searchParams.get("month"))) ? String(url.searchParams.get("month")) : months[0];
+      const entries = month ? (((await store().get(`log/${month}`, { type: "json" })) as LogEntry[]) || []) : [];
+      return json({ months, month: month || null, entries: entries.slice().reverse() });
     }
 
     // app config (accountant details)
@@ -316,7 +394,9 @@ export default async (req: Request, context: Context) => {
         const c = await getConfig();
         if (typeof body.accountantEmail === "string") c.accountantEmail = body.accountantEmail.trim().slice(0, 200);
         if (typeof body.accountantName === "string") c.accountantName = body.accountantName.trim().slice(0, 100);
+        const before = await getConfig();
         await store().setJSON("config/app", c);
+        log({ action: "config", text: "עדכון פרטי רואה החשבון", changes: diffRows(before, c) });
         return json({ config: c });
       }
     }
@@ -325,7 +405,12 @@ export default async (req: Request, context: Context) => {
     if (parts[0] === "years") {
       const y = parts[1];
       if (!y) {
-        if (m === "GET") return json({ years: await listYears() });
+        if (m === "GET") {
+          const years = await listYears();
+          const locked: Record<string, any> = {};
+          for (const yy of years) { const d = await readYear(yy); if (d?.doc.locked) locked[yy] = d.doc.locked; }
+          return json({ years, locked });
+        }
         if (m === "POST") {
           if (!canEdit) return fail("אין הרשאה", 403);
           const year = String(body.year || "");
@@ -344,11 +429,27 @@ export default async (req: Request, context: Context) => {
           doc.updatedBy = who;
           const { modified } = await store().setJSON(yearKey(year), doc, { onlyIfNew: !body.replace });
           if (!modified) return fail("השנה כבר קיימת");
+          log({ action: "year.create", year, text: body.data ? `יצירת שנת ${year} מייבוא קובץ (${doc.income.length} הכנסות, ${doc.expenses.length} הוצאות)` : body.copyFrom ? `יצירת שנת ${year} מהעתקת ${body.copyFrom}` : `יצירת שנת ${year} ריקה` });
           return json({ doc, years: await listYears() });
         }
         return fail("בקשה לא נתמכת", 405);
       }
       if (!validYear(y)) return fail("שנה לא תקינה");
+
+      // lock / unlock a year (admin only)
+      if (parts[2] === "lock" && (m === "POST" || m === "DELETE")) {
+        if (!isAdmin) return fail("רק מנהל יכול לנעול או לפתוח שנה", 403);
+        const lock = m === "POST";
+        const r = await mutateYear(y, (doc) => { doc.locked = lock ? { by: who, at: new Date().toISOString(), note: String(body.note || "").slice(0, 300) } : null; }, who);
+        if (r.error) return fail(r.error, r.status);
+        log({ action: lock ? "year.lock" : "year.unlock", year: y, text: lock ? `נעילת שנת ${y}${body.note ? " – " + String(body.note).slice(0, 100) : ""}` : `פתיחת הנעילה של שנת ${y}` });
+        return json({ doc: r.doc });
+      }
+      // any other change to a locked year is refused (GET and accountant share links stay available)
+      if (m !== "GET" && !(parts[2] === "shares")) {
+        const cur = await readYear(y);
+        if (cur?.doc.locked) return fail(`שנת ${y} נעולה לעריכה${cur.doc.locked.by ? " (ננעלה ע״י " + cur.doc.locked.by + ")" : ""}. מנהל יכול לפתוח אותה בהגדרות.`, 423);
+      }
 
       if (parts.length === 2) {
         if (m === "GET") {
@@ -362,6 +463,7 @@ export default async (req: Request, context: Context) => {
           const prev = await readYear(y);
           doc.invoices = prev?.doc.invoices || []; // invoice files are kept on import
           await store().setJSON(yearKey(y), doc);
+          log({ action: "year.import", year: y, text: `ייבוא קובץ שהחליף את נתוני ${y} (${doc.income.length} הכנסות, ${doc.expenses.length} הוצאות)` });
           return json({ doc });
         }
         if (m === "DELETE") {
@@ -369,14 +471,65 @@ export default async (req: Request, context: Context) => {
           await store().delete(yearKey(y));
           const { blobs } = await store().list({ prefix: `inv/${y}/` });
           for (const b of blobs) await store().delete(b.key);
+          log({ action: "year.delete", year: y, text: `מחיקת שנת ${y}` });
           return json({ years: await listYears() });
         }
       }
       if (!canEdit && m !== "GET") return fail("אין הרשאה לעריכה", 403);
 
       if (parts[2] === "settings" && m === "PUT") {
-        const r = await mutateYear(y, (doc) => { doc.settings = mergeSettings(doc.settings || defaultSettings(), body); }, who);
-        return r.error ? fail(r.error, r.status) : json({ doc: r.doc });
+        let before: any = null, after: any = null;
+        const r = await mutateYear(y, (doc) => { before = doc.settings || defaultSettings(); doc.settings = mergeSettings(before, body); after = doc.settings; }, who);
+        if (r.error) return fail(r.error, r.status);
+        const flat = (o: any) => ({ openingBalance: o.openingBalance, notes: o.notes, balanceTitle: o.balanceTitle, ...Object.fromEntries(Object.entries(o.bank || {}).map(([k, v]) => ["bank." + k, v])), ...Object.fromEntries(Object.entries(o.expFilter || {}).map(([k, v]) => ["expFilter." + k, (v as any[]).join(", ")])) });
+        const ch = diffRows(flat(before), flat(after));
+        if (ch.length) log({ action: "settings", year: y, text: "עדכון הגדרות שנה", changes: ch });
+        return json({ doc: r.doc });
+      }
+
+      // value lists (categories, status, body, level...): add / rename / delete (moving rows)
+      if ((parts[2] === "options" || parts[2] === "categories") && m === "PUT") {
+        const kind = body.kind as Kind;
+        if (!KINDS.includes(kind)) return fail("סוג לא תקין");
+        const field = String(body.field || "category");
+        if (!OPTION_FIELDS[kind].includes(field)) return fail("שדה לא תקין");
+        const name = String(body.name ?? "").trim().slice(0, 120), to = String(body.to ?? "").trim().slice(0, 120);
+        if (!name) return fail("חסר ערך");
+        if (field === "status" && SYSTEM_STATUSES.includes(name) && body.op !== "add") return fail(`"${name}" הוא ערך מערכת שהחישובים נשענים עליו ולא ניתן לשנות או למחוק אותו`);
+        const typed = (v: string) => (/^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v);
+        let moved = 0;
+        const stamp = { updatedAt: new Date().toISOString(), updatedBy: who };
+        const r = await mutateYear(y, (doc) => {
+          doc.settings = doc.settings || defaultSettings();
+          const opts = doc.settings.options || {};
+          opts[kind] = opts[kind] || {};
+          const legacy = field === "category" ? doc.settings.categories?.[kind] : undefined;
+          const list: string[] = Array.isArray(opts[kind][field]) ? opts[kind][field] : Array.isArray(legacy) ? legacy.slice()
+            : ([...new Set(doc[kind].map((x: any) => String(x[field] ?? "").trim()).filter(Boolean))] as string[]);
+          const same = (row: any) => String(row[field] ?? "").trim() === name;
+          if (body.op === "add") {
+            if (list.includes(name)) return "הערך כבר קיים";
+            list.push(name);
+          } else if (body.op === "rename") {
+            if (!to) return "חסר ערך חדש";
+            for (const row of doc[kind]) if (same(row)) { row[field] = typed(to); Object.assign(row, stamp); moved++; }
+            const i = list.indexOf(name); if (i >= 0) list.splice(i, 1);
+            if (!list.includes(to)) list.push(to);
+          } else if (body.op === "delete") {
+            const used = doc[kind].filter(same);
+            if (used.length && !to && !body.clear) return `יש ${used.length} שורות עם הערך – יש לבחור לאן להעביר אותן`;
+            for (const row of used) { row[field] = to ? typed(to) : null; Object.assign(row, stamp); moved++; }
+            const i = list.indexOf(name); if (i >= 0) list.splice(i, 1);
+            if (to && !list.includes(to)) list.push(to);
+          } else return "פעולה לא תקינה";
+          opts[kind][field] = list;
+          doc.settings.options = opts;
+          if (field === "category" && doc.settings.categories) delete doc.settings.categories[kind];
+        }, who);
+        if (r.error) return fail(r.error, r.status);
+        const fl = `${FIELD_HE[field] || field} (${kind === "income" ? "הכנסות" : "הוצאות"})`;
+        log({ action: "category." + body.op, year: y, kind, text: body.op === "add" ? `הוספת ערך "${name}" ל${fl}` : body.op === "rename" ? `שינוי ערך ב${fl}: "${name}" ← "${to}" (${moved} שורות)` : `מחיקת ערך "${name}" מ${fl}${moved ? ` – ${moved} שורות ${to ? `הועברו ל-"${to}"` : "נוקו"}` : ""}` });
+        return json({ doc: r.doc });
       }
       if (parts[2] === "invoices") {
         const invId = parts[3];
@@ -399,32 +552,47 @@ export default async (req: Request, context: Context) => {
           await store().set(invKey(y, id), new Blob([buf], { type: mime }));
           const inv: any = { id, fileName: String(body.fileName || "invoice").slice(0, 200), mime, size: buf.length, supplier: null, invoiceNo: null, date: null, amount: null, detail: null, notes: null,
             ...cleanInvMeta(body.meta || {}), expenseId: null, uploadedAt: stamp.updatedAt, uploadedBy: who, sentAt: null };
+          let exBefore: any = null;
           const r = await mutateYear(y, (doc) => {
             doc.invoices = doc.invoices || [];
             doc.invoices.push(inv);
+            if (body.apply?.expenseId) exBefore = { ...(doc.expenses.find((x: any) => x.id === body.apply.expenseId) || {}) };
             return applyInvoice(doc, inv, body.apply, stamp);
           }, who);
           if (r.error) { await store().delete(invKey(y, id)); return fail(r.error, r.status); }
+          const ex = inv.expenseId ? r.doc.expenses.find((x: any) => x.id === inv.expenseId) : null;
+          log({ action: "invoice.add", year: y, text: `העלאת חשבונית ${invSummary(inv)}${ex ? ` ושיוך להוצאה "${rowSummary(ex)}"` : ""}`, changes: exBefore && !body.apply?.linkOnly ? diffRows(exBefore, ex) : undefined, meta: { invoiceId: id } });
           return json({ doc: r.doc, invoice: inv });
         }
         if (m === "PUT" && invId) {
+          let invBefore: any = null, invAfter: any = null, exBefore: any = null;
           const r = await mutateYear(y, (doc) => {
             const inv = (doc.invoices || []).find((i: any) => i.id === invId);
             if (!inv) return "החשבונית לא נמצאה";
+            invBefore = { supplier: inv.supplier, invoiceNo: inv.invoiceNo, date: inv.date, amount: inv.amount, notes: inv.notes, expenseId: inv.expenseId };
             Object.assign(inv, cleanInvMeta(body.meta || {}));
             if (body.unlink) inv.expenseId = null;
-            return applyInvoice(doc, inv, body.apply, stamp);
+            if (body.apply?.expenseId) exBefore = { ...(doc.expenses.find((x: any) => x.id === body.apply.expenseId) || {}) };
+            const e = applyInvoice(doc, inv, body.apply, stamp);
+            invAfter = { supplier: inv.supplier, invoiceNo: inv.invoiceNo, date: inv.date, amount: inv.amount, notes: inv.notes, expenseId: inv.expenseId };
+            return e;
           }, who);
-          return r.error ? fail(r.error, r.status) : json({ doc: r.doc });
+          if (r.error) return fail(r.error, r.status);
+          const ex = invAfter.expenseId ? r.doc.expenses.find((x: any) => x.id === invAfter.expenseId) : null;
+          log({ action: "invoice.update", year: y, text: `עדכון חשבונית ${invSummary(invAfter)}${body.unlink ? " – ביטול שיוך" : ex && invBefore.expenseId !== invAfter.expenseId ? ` – שיוך להוצאה "${rowSummary(ex)}"` : ""}`,
+            changes: [...diffRows({ ...invBefore, expenseId: undefined }, { ...invAfter, expenseId: undefined }), ...(exBefore ? diffRows(exBefore, ex) : [])], meta: { invoiceId: invId } });
+          return json({ doc: r.doc });
         }
         if (m === "DELETE" && invId) {
+          let gone: any = null;
           const r = await mutateYear(y, (doc) => {
-            const n = (doc.invoices || []).length;
-            doc.invoices = (doc.invoices || []).filter((i: any) => i.id !== invId);
-            if (doc.invoices.length === n) return "החשבונית לא נמצאה";
+            gone = (doc.invoices || []).find((i: any) => i.id === invId);
+            if (!gone) return "החשבונית לא נמצאה";
+            doc.invoices = doc.invoices.filter((i: any) => i.id !== invId);
           }, who);
           if (r.error) return fail(r.error, r.status);
           await store().delete(invKey(y, invId));
+          log({ action: "invoice.delete", year: y, text: `מחיקת חשבונית ${invSummary(gone)} (${gone.fileName})` });
           return json({ doc: r.doc });
         }
       }
@@ -460,11 +628,13 @@ export default async (req: Request, context: Context) => {
           const r = await mutateYear(y, (doc) => {
             for (const inv of doc.invoices || []) if (invoiceIds.includes(inv.id)) inv.sentAt = sh.createdAt;
           }, who);
+          log({ action: "share.create", year: y, text: `שליחה לרואה חשבון: ${invoiceIds.length} חשבוניות${hasReport ? " + דוח" : ""} – "${sh.title}" (בתוקף ${days} ימים)` });
           return json({ token, share: sh, doc: r.doc });
         }
         if (m === "DELETE" && parts[3]) {
           await store().delete(shareKey(parts[3]));
           await store().delete(shareReportKey(parts[3]));
+          log({ action: "share.delete", year: y, text: "ביטול קישור ששותף עם רואה החשבון" });
           return json({ ok: true });
         }
       }
@@ -475,24 +645,37 @@ export default async (req: Request, context: Context) => {
         const stamp = { updatedAt: new Date().toISOString(), updatedBy: who };
         if (m === "POST" && !id) {
           const rows = Array.isArray(body.rows) ? body.rows : [body.row];
-          const r = await mutateYear(y, (doc) => { for (const row of rows) doc[kind].push({ ...cleanRow(row), id: newId(), ...stamp }); }, who);
-          return r.error ? fail(r.error, r.status) : json({ doc: r.doc });
+          const added: any[] = [];
+          const r = await mutateYear(y, (doc) => { added.length = 0; for (const row of rows) { const n = { ...cleanRow(row), id: newId(), ...stamp }; doc[kind].push(n); added.push(n); syncOptions(doc, kind, n); } }, who);
+          if (r.error) return fail(r.error, r.status);
+          if (added.length === 1) log({ action: "row.add", year: y, kind, text: `הוספת ${KL[kind]}: ${rowSummary(added[0])}`, meta: { rowId: added[0].id } });
+          else log({ action: "row.add", year: y, kind, text: `הוספת ${added.length} שורות ${kind === "income" ? "הכנסות" : "הוצאות"} (ייבוא)` });
+          return json({ doc: r.doc });
         }
         if (m === "PUT" && id) {
+          let before: any = null, after: any = null;
           const r = await mutateYear(y, (doc) => {
             const i = doc[kind].findIndex((x: any) => x.id === id);
             if (i < 0) return "השורה לא נמצאה (אולי נמחקה)";
-            doc[kind][i] = { ...cleanRow(body.row), id, ...stamp };
+            before = doc[kind][i];
+            after = doc[kind][i] = { ...cleanRow(body.row), id, ...stamp };
+            syncOptions(doc, kind, after);
           }, who);
-          return r.error ? fail(r.error, r.status) : json({ doc: r.doc });
+          if (r.error) return fail(r.error, r.status);
+          const ch = diffRows(before, after);
+          if (ch.length) log({ action: "row.update", year: y, kind, text: `עריכת ${KL[kind]}: ${rowSummary(after)}`, changes: ch, meta: { rowId: id } });
+          return json({ doc: r.doc });
         }
         if (m === "DELETE" && id) {
+          let gone: any = null;
           const r = await mutateYear(y, (doc) => {
-            const n = doc[kind].length;
+            gone = doc[kind].find((x: any) => x.id === id);
+            if (!gone) return "השורה לא נמצאה";
             doc[kind] = doc[kind].filter((x: any) => x.id !== id);
-            if (doc[kind].length === n) return "השורה לא נמצאה";
           }, who);
-          return r.error ? fail(r.error, r.status) : json({ doc: r.doc });
+          if (r.error) return fail(r.error, r.status);
+          log({ action: "row.delete", year: y, kind, text: `מחיקת ${KL[kind]}: ${rowSummary(gone)}`, changes: diffRows(gone, {}), meta: { rowId: id } });
+          return json({ doc: r.doc });
         }
       }
     }
@@ -501,6 +684,6 @@ export default async (req: Request, context: Context) => {
     console.error(e);
     return fail("שגיאת שרת: " + (e?.message || e), 500);
   }
-};
+}
 
 export const config: Config = { path: "/api/*" };
