@@ -515,3 +515,10 @@ nav.tabs .lock-ico,.side-years .lock-ico{font-size:12px}
 .icon-btn.ico{min-width:30px;padding:3px 6px;font-size:14px;line-height:1.2}
 .row-actions{gap:4px}
 @media (max-width:1500px){table.dt td.long{min-width:180px}table.dt td,table.dt th{padding-inline:6px}}
+
+/* v1.5 forgot / reset password */
+.login-links{text-align:center;margin-top:14px}
+.login-links .linkbtn{font-size:13px;margin:0}
+.ok-msg{background:#e7f6f3;color:#0b6b62;border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.55;margin:0 0 12px}
+.req-tag{display:inline-block;background:#fff4e5;color:#8a4b00;border-radius:999px;padding:1px 8px;font-size:11px;font-weight:700;margin-inline-start:4px}
+.req-dot{display:inline-block;min-width:18px;height:18px;line-height:18px;border-radius:9px;background:#F06A2C;color:#fff;font-size:11px;font-weight:700;text-align:center;padding:0 5px;margin-inline-start:4px}

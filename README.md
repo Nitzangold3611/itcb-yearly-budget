@@ -8,3 +8,13 @@
 - ייבוא וייצוא: אקסל (בפורמט התקציב) וגיבוי JSON
 
 פריסה: `netlify deploy --prod` (אין שלב build).
+
+## בדיקות
+
+`npm install` ואז `npm test` – בדיקות שרת (node:test) ובדיקות דפדפן (Playwright + pytest). הדוח נכתב ל-`tests/reports/latest.html`, וסיכום לכל גרסה ב-`tests/reports/v<גרסה>.md`.
+
+## איפוס סיסמה (מגרסה 1.5.0)
+
+- בלי שירות מייל: הבקשה מ"שכחתי סיסמה" מסומנת למנהל בניהול משתמשים (🔑), והמנהל מאפס ושולח סיסמה זמנית.
+- עם Resend: מגדירים ב-Netlify את `RESEND_API_KEY` ואת `MAIL_FROM` (כתובת בדומיין שאומת ב-Resend, ברירת מחדל `ITCB <noreply@itcb.org.il>`), והמשתמש מקבל קישור חד־פעמי במייל.
+

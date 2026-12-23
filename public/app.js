@@ -1,6 +1,6 @@
 /* ITCB yearly budget – client */
 (() => {
-  const VERSION = "1.4.0";
+  const VERSION = "1.5.0";
   const ROLE_LABEL = { admin: "מנהל", editor: "עורך", viewer: "צופה" };
   const MONTHS = ["", "ינואר", "פברואר", "מרץ", "אפריל", "מאי", "יוני", "יולי", "אוגוסט", "ספטמבר", "אוקטובר", "נובמבר", "דצמבר"];
   const MSHORT = ["", "ינו׳", "פבר׳", "מרץ", "אפר׳", "מאי", "יוני", "יולי", "אוג׳", "ספט׳", "אוק׳", "נוב׳", "דצמ׳"];
@@ -155,14 +155,18 @@
     bindEyes();
     return document.getElementById("authForm");
   }
-  function renderLogin() {
+  function renderLogin(notice, prefill) {
     const f = loginShell(`
       <h1>תוכנית תקציב שנתית</h1>
       <p class="sub">כניסה למערכת ניהול התקציב של ITCB</p>
       <div class="field"><label for="u">מייל</label><input class="input" id="u" type="email" autocomplete="username" dir="ltr" required></div>
       ${pwField("p", "סיסמה", "current-password", "required")}
       <div class="err" id="err"></div>
-      <button class="btn primary block" type="submit">כניסה</button>`);
+      <div class="ok-msg ${notice ? "" : "hidden"}" id="loginOk">${esc(notice || "")}</div>
+      <button class="btn primary block" type="submit">כניסה</button>
+      <div class="login-links"><button type="button" class="linkbtn" id="forgotLink">שכחתי סיסמה</button></div>`);
+    if (prefill) document.getElementById("u").value = prefill;
+    document.getElementById("forgotLink").onclick = () => renderForgot(document.getElementById("u").value);
     f.onsubmit = async (e) => {
       e.preventDefault();
       const btn = f.querySelector("button[type=submit]"); btn.disabled = true;
@@ -214,6 +218,67 @@
       } catch (er) { err.textContent = er.message; }
     };
   }
+  // v1.5: forgot password -> one-time link by email
+  function renderForgot(email) {
+    const f = loginShell(`
+      <h1>שכחתי סיסמה</h1>
+      <p class="sub">הזן את המייל שאיתו אתה נכנס למערכת, ונשלח אליך קישור לבחירת סיסמה חדשה.</p>
+      <div class="field"><label for="fgEmail">מייל</label><input class="input" id="fgEmail" type="email" autocomplete="username" dir="ltr" required value="${esc(email || "")}"></div>
+      <div class="err" id="err"></div>
+      <div class="ok-msg hidden" id="fgOk"></div>
+      <button class="btn primary block" type="submit">שליחת קישור לאיפוס</button>
+      <button class="btn ghost block" type="button" id="fgBack" style="margin-top:8px">חזרה לכניסה</button>`);
+    const inp = document.getElementById("fgEmail");
+    document.getElementById("fgBack").onclick = () => renderLogin("", inp.value.trim());
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = f.querySelector('[type="submit"]'), err = document.getElementById("err"), ok = document.getElementById("fgOk");
+      btn.disabled = true; err.textContent = ""; ok.classList.add("hidden");
+      try {
+        const r = await api("forgot", { method: "POST", body: { email: inp.value.trim() } });
+        ok.textContent = r.via === "admin"
+          ? "אם המייל רשום במערכת, הבקשה הועברה למנהל המערכת. הוא יאפס את הסיסמה וישלח לך סיסמה זמנית בוואטסאפ או במייל."
+          : "אם המייל רשום במערכת, נשלח אליו עכשיו קישור לאיפוס הסיסמה. הקישור תקף לשעה. לא הגיע? בדוק גם בתיקיית הספאם.";
+        ok.classList.remove("hidden");
+        btn.textContent = "שליחה חוזרת";
+        setTimeout(() => { btn.disabled = false; }, 60000);
+      } catch (er) { err.textContent = er.message; btn.disabled = false; }
+    };
+    inp.focus();
+  }
+  function renderReset(token) {
+    const f = loginShell(`
+      <h1>בחירת סיסמה חדשה</h1>
+      <p class="sub">בחר סיסמה חדשה למערכת התקציב השנתי.</p>
+      ${pwField("rsNew", "סיסמה חדשה (8 תווים לפחות)", "new-password", "required minlength=8")}
+      ${pwField("rsAgain", "אימות הסיסמה החדשה", "new-password", "required")}
+      <div class="err" id="err"></div>
+      <button class="btn primary block" type="submit">שמירת הסיסמה</button>
+      <div class="login-links"><button type="button" class="linkbtn" id="rsForgot">בקשת קישור חדש</button></div>`);
+    document.getElementById("rsForgot").onclick = () => renderForgot("");
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      const n = document.getElementById("rsNew").value, a = document.getElementById("rsAgain").value, err = document.getElementById("err");
+      if (n !== a) { err.textContent = "הסיסמאות אינן תואמות"; return; }
+      const btn = f.querySelector('[type="submit"]'); btn.disabled = true;
+      try {
+        const r = await api("reset", { method: "POST", body: { token, password: n } });
+        renderLogin("הסיסמה עודכנה. אפשר להיכנס עם הסיסמה החדשה.", r.email);
+        document.getElementById("p").focus();
+      } catch (er) { err.textContent = er.message; btn.disabled = false; }
+    };
+    document.getElementById("rsNew").focus();
+  }
+  // the email link: drop the token from the address bar, sign out of any open session, show the reset form
+  function takeResetLink() {
+    const rm = /^#reset=([\w-]{20,})$/.exec(location.hash);
+    if (!rm) return false;
+    history.replaceState(null, "", location.pathname + location.search);
+    bootGen++; // a boot still loading must not draw over the form
+    S.token = null; S.user = null; S.docs = {}; store.del("itcb_budget_token");
+    renderReset(rm[1]);
+    return true;
+  }
   function logout() { S.token = null; S.user = null; S.docs = {}; store.del("itcb_budget_token"); renderLogin(); }
 
   // ---------- routing ----------
@@ -227,21 +292,29 @@
     return { year: a, view: b };
   }
 
+  let bootGen = 0;
   async function boot() {
+    const gen = ++bootGen;
+    const stale = () => gen !== bootGen; // a newer boot or the reset link took over
     $app.innerHTML = `<div class="loading">טוען…</div>`;
     try {
-      if (!S.user) S.user = (await api("me")).user;
+      const me = await api("me");
+      S.user = me.user; S.resetRequests = me.resetRequests || 0;
+      if (stale()) return;
       if (!S.user.mustChange) S.config = (await api("config").catch(() => ({ config: {} }))).config || {};
+      if (stale()) return;
       if (S.user.mustChange) return renderFirstPassword("");
       const yr = await api("years");
+      if (stale()) return;
       S.years = yr.years; S.locked = yr.locked || {};
       const h = readHash();
       S.year = S.years.includes(h.year) ? h.year : (S.years.includes(String(new Date().getFullYear())) ? String(new Date().getFullYear()) : S.years[S.years.length - 1] || null);
       if ((h.view === "users" && isAdmin()) || h.view === "log") S.view = h.view;
       else S.view = isYearView(h.view) ? h.view : "income";
       if (S.year) await loadYear(S.year);
+      if (stale()) return;
       render();
-    } catch (e) { if (S.token) { $app.innerHTML = `<div class="loading">${esc(e.message)}</div>`; } }
+    } catch (e) { if (S.token && !stale()) { $app.innerHTML = `<div class="loading">${esc(e.message)}</div>`; } }
   }
   async function loadYear(y, force) {
     if (!S.docs[y] || force) S.docs[y] = (await api("years/" + y)).doc;
@@ -276,7 +349,7 @@
         <nav class="tabs" aria-label="שנים">${yearTabs}
           ${canEditRole() ? `<button class="add-year" data-act="newYear">+ שנה חדשה</button>` : ""}
           <span class="sep"></span><button data-act="log" class="${S.view === "log" ? "active" : ""}">📜 יומן שינויים</button>
-          ${isAdmin() ? `<button data-act="users" class="${S.view === "users" ? "active" : ""}">👥 ניהול משתמשים</button>` : ""}
+          ${isAdmin() ? `<button data-act="users" class="${S.view === "users" ? "active" : ""}">👥 ניהול משתמשים${S.resetRequests ? ` <span class="req-dot" title="בקשות איפוס סיסמה">${S.resetRequests}</span>` : ""}</button>` : ""}
         </nav>
         ${inYear && S.year ? `<nav class="subtabs" aria-label="לשוניות">${VIEWS.map(([k, l], i) => `<button data-view="${k}" class="${S.view === k ? "active" : ""}"><span class="num">${i + 1}</span>${l}</button>`).join("")}<button data-view="settings" class="settings-tab ${S.view === "settings" ? "active" : ""}">⚙ הגדרות</button></nav>` : ""}
       </header>
@@ -290,7 +363,7 @@
         ${S.year ? `<div class="side-group">לשוניות ${S.year}</div>${VIEWS.map(([k, l], i) => `<button data-view="${k}" class="${S.view === k ? "active" : ""}"><span class="si num-badge">${i + 1}</span>${l}</button>`).join("")}<button data-view="settings" class="${S.view === "settings" ? "active" : ""}"><span class="si">⚙</span>הגדרות ${S.year}</button>` : ""}
         <div class="side-group">חשבון</div>
         <button data-act="log" class="${S.view === "log" ? "active" : ""}"><span class="si">📜</span>יומן שינויים</button>
-        ${isAdmin() ? `<button data-act="users" class="${S.view === "users" ? "active" : ""}"><span class="si">👥</span>ניהול משתמשים</button>` : ""}
+        ${isAdmin() ? `<button data-act="users" class="${S.view === "users" ? "active" : ""}"><span class="si">👥</span>ניהול משתמשים${S.resetRequests ? ` <span class="req-dot" title="בקשות איפוס סיסמה">${S.resetRequests}</span>` : ""}</button>` : ""}
         <button data-act="pw"><span class="si">🔑</span>שינוי סיסמה</button>
         <button data-act="logout"><span class="si">↩</span>יציאה</button>
         <div class="side-ver">גרסה ${VERSION}</div>
@@ -1011,7 +1084,7 @@
         <div class="roles-help"><div><b>צופה</b>צפייה בכל הלשוניות וייצוא קבצים</div><div><b>עורך</b>הוספה, עריכה ומחיקה של שורות, ייבוא קבצים ויצירת שנים</div><div><b>מנהל</b>כל הרשאות העורך + ניהול משתמשים ומחיקת שנים</div></div>
       </div>
       <div class="panel" style="overflow:auto"><table class="simple"><thead><tr><th>שם</th><th>מייל</th><th>הרשאה</th><th>כניסה אחרונה</th><th>סטטוס</th><th></th></tr></thead><tbody>
-        ${S.users.map((u) => `<tr><td><b>${esc(u.name)}</b></td><td dir="ltr" style="text-align:right">${esc(u.email)}</td>
+        ${S.users.map((u) => `<tr><td><b>${esc(u.name)}</b>${u.resetRequestedAt ? ` <span class="req-tag">🔑 ביקש איפוס סיסמה</span>` : ""}</td><td dir="ltr" style="text-align:right">${esc(u.email)}</td>
           <td><select class="input" style="width:auto" data-role="${esc(u.email)}">${Object.entries(ROLE_LABEL).map(([k, l]) => `<option value="${k}" ${u.role === k ? "selected" : ""}>${l}</option>`).join("")}</select></td>
           <td>${u.lastLogin ? fmtDate(u.lastLogin) : '<span class="muted">טרם נכנס</span>'}</td>
           <td>${u.mustChange ? '<span class="badge b-fc">ממתין לבחירת סיסמה</span>' : '<span class="badge b-done">פעיל</span>'}</td>
@@ -1922,6 +1995,7 @@
 
   // ================= SETTINGS, CATEGORIES, LOCK, ACTIVITY LOG (v1.4) =================
   const VERSIONS = [
+    ["1.5.0", "23.12.2026", "קישור \"שכחתי סיסמה\" במסך הכניסה: קישור חד־פעמי לאיפוס נשלח למייל (תקף לשעה); איפוס מנתק חיבורים קודמים של אותו משתמש"],
     ["1.4.0", "02.12.2026", "שכפול שורה בכפתור; מסך הגדרות עם ניהול קטגוריות (הוספה, שינוי שם, מחיקה והעברת שורות); נעילת שנה ע״י מנהל; יומן שינויים; פריסה לכל רוחב המסך וסרגל לשוניות בכמה שורות"],
     ["1.3.1", "25.11.2026", "צירוף חשבונית/קבלה מתוך חלון הוספה/עריכה של הוצאה, עם השלמה אוטומטית של שדות ריקים"],
     ["1.3.0", "25.11.2026", "ספריית חשבוניות: העלאה, זיהוי אוטומטי (PDF + OCR), שיוך לדוח באישור, שליחה לרו״ח בקישור מאובטח, ייצוא ZIP ואקסל"],
@@ -2067,7 +2141,7 @@
   const ACTION_GROUPS = {
     data: ["row.add", "row.update", "row.delete"], invoices: ["invoice.add", "invoice.update", "invoice.delete", "share.create", "share.delete"],
     settings: ["settings", "category.add", "category.rename", "category.delete", "config", "year.create", "year.import", "year.delete", "year.lock", "year.unlock"],
-    users: ["user.add", "user.update", "user.delete", "password", "setup"], login: ["login"],
+    users: ["user.add", "user.update", "user.delete", "password", "password.forgot", "password.reset", "password.request", "setup"], login: ["login"],
   };
   const ACTION_BADGE = (a) => {
     if (a.endsWith(".add") || a === "year.create" || a === "share.create") return ["b-done", "הוספה"];
@@ -2126,6 +2200,7 @@
 
   // ---------- start ----------
   window.addEventListener("hashchange", () => {
+    if (takeResetLink()) return;
     if (!S.user) return;
     const h = readHash();
     if ((h.view === "users" && isAdmin()) || h.view === "log") { if (S.view !== h.view) { S.view = h.view; render(); } return; }
@@ -2134,6 +2209,7 @@
     }
   });
   (async () => {
+    if (takeResetLink()) return;
     if (S.token) return boot();
     try { const st = await api("status"); if (st.needsSetup) return renderSetup(); } catch {}
     renderLogin();

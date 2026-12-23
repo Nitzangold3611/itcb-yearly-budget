@@ -1,2 +1,5 @@
 node_modules
 .netlify
+tests/.build
+tests/.artifacts
+__pycache__
